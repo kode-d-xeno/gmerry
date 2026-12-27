@@ -3,15 +3,28 @@
 //   git log 1f7a65bbb8dab52b5b54d8f7be119257cc37c9bc.. -- extension.js btree.js
 // Spec: docs/designs/gmerry-cinnamon.md.
 
+imports.cairo; // sem ele o GJS não converte o que get_image devolve
 const Clutter = imports.gi.Clutter;
+const Gdk = imports.gi.Gdk;
 const Gio = imports.gi.Gio;
 const GLib = imports.gi.GLib;
 const Meta = imports.gi.Meta;
+const Signals = imports.signals;
 const St = imports.gi.St;
+const cairo = imports.gi.cairo;
 const Main = imports.ui.main;
+const Settings = imports.ui.settings;
 
 const GAP = 12; // px
+const BORDER = 3; // px, em volta da janela em foco, por fora dela (cabe no GAP); 0 desliga
+const BORDER_FALLBACK = '#35a854'; // só se o tema não informar a cor de destaque
+const CORNER = 32; // px: tamanho do canto fotografado para medir o arredondamento
+const CORNER_DELAY = 300; // ms depois da última mudança de tamanho, com a animação já no fim
 const ANIMATION_DURATION = 250; // ms
+const SLIDE_DURATION = 350; // ms, ao passar para outro monitor
+const OPEN_DURATION = 150; // ms, vezes a velocidade escolhida em Efeitos
+const OPEN_WAIT = 250; // ms: espera máxima até a janela nova ocupar a vaga; depois aparece onde estiver
+const FIT_DELAY = 200; // ms até conferir quem não aceitou o tamanho da vaga
 const TILE_ON_STARTUP = true;
 const TOGGLE_KEY = '<Super>t';
 const ANIMATE_SCALE = true; // false: só desliza a posição (plano B da spec)
@@ -103,6 +116,81 @@ const same = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.he
 // O Cinnamon não tem o display.list_all_windows() do GNOME Shell. Esta lista inclui a janela que ainda anima o fechamento.
 const allWindows = () => global.get_window_actors().map(actor => actor.meta_window);
 
+// A cor de destaque escolhida em Temas não tem chave própria no Cinnamon: ela
+// vem dentro do tema. A parte cheia do controle deslizante é sempre dessa cor.
+function accentColor() {
+    const probe = new St.Widget({style_class: 'slider popup-slider-menu-item', visible: false});
+    Main.uiGroup.add_child(probe); // o tema só vale para ator no palco
+    const [found, color] = probe.get_theme_node().lookup_color('-slider-active-background-color', false);
+    probe.destroy();
+    return found ? color.to_string().slice(0, 7) : BORDER_FALLBACK; // #rrggbbaa sem o alfa
+}
+
+// Raio do canto superior esquerdo de uma imagem quadrada, pela transparência:
+// acha onde a janela começa em cada linha e escolhe o círculo que melhor combina.
+// `at(x, y)` devolve o alfa.
+function fitRadius(at, size) {
+    const solid = at(size - 1, size - 1) / 2; // a sombra é bem mais fraca que isso
+    const rows = Math.min(8, size);
+    const edges = [];
+    for (let y = 0; y < rows; y++) {
+        let x = 0;
+        while (x < size && at(x, y) < solid)
+            x++;
+        edges.push(x);
+    }
+    let best = 0, least = Infinity;
+    for (let radius = 0; radius <= size; radius += 0.5) {
+        let error = 0;
+        for (let y = 0; y < rows; y++) {
+            const up = radius - y - 0.5;
+            const x = up > 0 ? radius - Math.sqrt(radius * radius - up * up) : 0;
+            error += (x - edges[y]) ** 2;
+        }
+        if (error < least)
+            [best, least] = [radius, error];
+    }
+    return best;
+}
+
+// Quem arredonda a janela é o próprio programa, cada um de um jeito, e nada
+// informa o raio: só medindo. Na ordem do CSS: cima-esq., cima-dir., baixo-dir., baixo-esq.
+function cornerRadii(win) {
+    const actor = win.get_compositor_private();
+    const f = win.get_frame_rect();
+    const b = win.get_buffer_rect();
+    const n = Math.min(CORNER, f.width, f.height);
+    return [[0, 0], [1, 0], [1, 1], [0, 1]].map(([right, bottom]) => {
+        const surface = actor.get_image(new cairo.RectangleInt({
+            x: f.x - b.x + right * (f.width - n),
+            y: f.y - b.y + bottom * (f.height - n),
+            width: n,
+            height: n,
+        }));
+        const size = Math.min(surface.getWidth(), surface.getHeight());
+        const image = Gdk.pixbuf_get_from_surface(surface, 0, 0, size, size);
+        if (!image.get_has_alpha())
+            return 0;
+        const [pixels, stride] = [image.get_pixels(), image.get_rowstride()];
+        const flip = (v, on) => on ? size - 1 - v : v;
+        const radius = fitRadius((x, y) => pixels[flip(y, bottom) * stride + flip(x, right) * 4 + 3], size);
+        return radius * n / size; // a imagem sai nos pixels do app, que com escala são mais
+    });
+}
+
+// Canal combinado com a extensão Rounded Corners, que recorta as janelas por
+// cima do que o programa desenhou (a imagem medida não mostra isso) e deixa em
+// win._roundedCornersRadius o raio [cima, baixo]. Quem carrega primeiro o cria.
+function roundedCorners() {
+    let notifier = global.roundedCornersNotifier;
+    if (typeof notifier?.connect !== 'function') {
+        notifier = {enabled: false};
+        Signals.addSignalMethods(notifier);
+        global.roundedCornersNotifier = notifier;
+    }
+    return notifier;
+}
+
 // Todo tratador passa por aqui: uma exceção vai para o log e deixa as janelas
 // onde estão.
 function guard(fn) {
@@ -116,6 +204,8 @@ function guard(fn) {
 class GMerry {
     constructor(meta) {
         this._path = meta.path;
+        this._uuid = meta.uuid;
+        this._floating = []; // regras {app, title}, em minúsculas
     }
 
     enable() {
@@ -145,6 +235,13 @@ class GMerry {
         // agendado, preso ao envoltório do disable() anterior, e a fila não agenda outro.
         chrome.updateRegions();
 
+        this._settings = new Settings.ExtensionSettings(this, this._uuid);
+        this._settings.connect('changed::floating', () => guard(() => {
+            this._readFloating();
+            this._schedule();
+        }));
+        this._readFloating();
+
         // Estado só em memória, por número de criação da janela (inteiro), para
         // não prender a janela fechada.
         this._order = new Map(); // seq -> número de ordem (troca de lugar)
@@ -156,16 +253,28 @@ class GMerry {
         this._monocle = new Set(); // chaves dos grupos em Monocle; sobrevive ao Super+T
         this._bounces = new Map(); // seq -> {since, n}: trocas de monitor recentes
         this._last = new Map(); // seq -> retângulo onde a janela foi posta por último
+        this._joining = new Set(); // seq das já maximizadas ao ligar o tiling: entram na divisão
         this._jumped = new Map(); // seq -> de onde a janela veio ao trocar de monitor
         this._grabbed = null;
+        this._border = null; // borda da janela em foco, filha do ator dela
+        this._seen = new Map(); // seq -> {monitor, frame, before}: moldura no monitor atual e no anterior
+        this._radii = new Map(); // seq -> arredondamento medido de cada canto
+        this._measure = 0;
+        this._covered = new Map(); // ator escondido atrás da janela da frente no Monocle -> {opacity, id}
+        this._fades = new WeakSet(); // animações de opacidade do Cinnamon já acompanhadas
+        this._opening = new Map(); // seq -> {actor, id}: abertas agora, escondidas até ocupar a vaga
+        this._accent = null; // cor de destaque do tema, lida quando preciso
         this._later = 0;
         this._settle = 0;
+        this._fit = 0;
+        this._refits = new Map(); // seq -> pedidos refeitos desde a última divisão
         this._waits = 0;
         this._on = false;
 
         const icon = name => Gio.FileIcon.new(Gio.File.new_for_path(`${this._path}/icons/${name}.svg`));
         this._tiledIcon = icon('gmerry-symbolic');
         this._monocleIcon = icon('gmerry-monocle-symbolic');
+        this._offIcon = icon('gmerry-off-symbolic'); // só no aviso: no painel quem apaga é a opacidade
         // Membro privado do Cinnamon; panels tem buracos (null) nos índices sem painel.
         // shortcut: painel criado depois do enable fica sem ícone; ouvir panelManager se incomodar
         this._buttons = Main.panelManager.panels.filter(Boolean).map(panel => {
@@ -186,6 +295,16 @@ class GMerry {
         });
         // Fora de _setTiling: o ícone acompanha a janela maximizada também com o tiling desligado.
         this._iconSignals = [
+            [roundedCorners(), roundedCorners().connect('radius-changed', (_notifier, win) => guard(() => {
+                if (this._border && win === global.display.focus_window)
+                    this._styleBorder(win);
+            }))],
+            // Tema ou cor de destaque trocados: refaz a borda na cor nova.
+            [Main.themeManager, Main.themeManager.connect('theme-set', () => guard(() => {
+                this._accent = null;
+                this._border?.destroy();
+                this._syncBorder();
+            }))],
             [global.display, global.display.connect('notify::focus-window', () => guard(() => {
                 // Histórico curto do foco: _follow precisa saber quem tinha o foco ao ser movida.
                 this._prevFocus = this._focus;
@@ -213,12 +332,14 @@ class GMerry {
         if (!this._chrome)
             return;
         this._setTiling(false);
+        this._settings.finalize();
+        this._settings = null;
         for (const [source, id] of this._iconSignals)
             source.disconnect(id);
         for (const button of this._buttons)
             button.destroy();
-        this._buttons = this._tiledIcon = this._monocleIcon = this._focus = this._prevFocus = null;
-        this._order = this._drawn = this._requested = this._pending = this._fresh = this._animated = this._monocle = this._bounces = this._last = this._jumped = null;
+        this._buttons = this._tiledIcon = this._monocleIcon = this._offIcon = this._focus = this._prevFocus = null;
+        this._order = this._drawn = this._requested = this._pending = this._fresh = this._animated = this._monocle = this._bounces = this._last = this._joining = this._jumped = this._radii = this._opening = this._seen = null;
         // Um updateRegions já agendado ainda aponta para o envoltório: sem a
         // marca, ele não recria as faixas destruídas abaixo.
         this._active = false;
@@ -297,6 +418,169 @@ class GMerry {
         if (announce && this._on && !!full !== this._full)
             Main.osdWindowManager.show(-1, full ? this._monocleIcon : this._tiledIcon, full ? 'Monocle' : 'Tiling');
         this._full = !!full;
+        this._syncBorder();
+    }
+
+    // Filha do ator da janela: acompanha sozinha a animação, a pilha e a troca
+    // de área de trabalho. Só nas janelas que o tiling controla.
+    _syncBorder() {
+        const win = global.display.focus_window;
+        const actor = BORDER && this._on && win && this._eligible(win) && !maximized(win)
+            ? win.get_compositor_private() : null;
+        if (this._border && this._border.get_parent() !== actor)
+            this._border.destroy(); // o 'destroy' abaixo zera a referência
+        if (!actor) {
+            this._cancelMeasure();
+            return;
+        }
+        const f = win.get_frame_rect();
+        const b = win.get_buffer_rect();
+        const w = BORDER * global.ui_scale; // o St também multiplica os px do estilo
+        const [width, height] = [f.width + 2 * w, f.height + 2 * w];
+        const created = !this._border;
+        if (created) {
+            const border = new St.Widget({reactive: false});
+            // Também quando a janela fecha e leva a borda junto.
+            border.connect('destroy', () => {
+                if (this._border === border)
+                    this._border = null;
+            });
+            actor.add_child(border);
+            this._border = border;
+            if (!this._radii.has(win.get_stable_sequence()) && !this._fading(actor))
+                this._measureCorners(win);
+            this._styleBorder(win);
+        }
+        // O app pode mudar os cantos junto com o tamanho: mede de novo quando assentar.
+        if (created || this._border.width !== width || this._border.height !== height) {
+            this._scheduleMeasure(win);
+        }
+        this._border.set_position(f.x - b.x - w, f.y - b.y - w);
+        this._border.set_size(width, height);
+    }
+
+    // Abrir e restaurar: o Cinnamon guarda a opacidade do ator, parte de zero e
+    // volta a ela. Mexer no meio a deixaria errada; confere de novo no fim.
+    _fading(actor) {
+        const fade = actor.get_transition('opacity');
+        if (fade && !this._fades.has(fade)) {
+            this._fades.add(fade);
+            fade.connect('stopped', () => {
+                if (this._on)
+                    this._schedule();
+            });
+        }
+        const seq = actor.meta_window.get_stable_sequence();
+        return !!fade || this._fresh.has(seq) || this._opening.has(seq);
+    }
+
+    // No Monocle as janelas ficam empilhadas no mesmo lugar, e os cantos e as
+    // sombras das de trás vazam pelos cantos arredondados da que está na frente.
+    // Só esconde a que está de fato coberta e parada. Pela opacidade: as
+    // miniaturas (Alt+Tab, barra, Expo) desenham a janela sem depender dela.
+    _syncCovered() {
+        const covered = new Set();
+        if (this._on && this._monocle.size) {
+            const tops = new Map(); // grupo -> moldura da janela da frente
+            for (const actor of global.get_window_actors().reverse()) { // da frente para trás
+                const win = actor.meta_window;
+                if (!this._eligible(win) || win === this._grabbed || maximized(win))
+                    continue;
+                const key = this._key(win);
+                if (!this._monocle.has(key) || this._animated.has(actor))
+                    continue;
+                const f = win.get_frame_rect();
+                const top = tops.get(key);
+                if (!top) {
+                    this._uncover(actor);
+                    // Ainda aparecendo: não esconde nada, a de baixo é que se vê.
+                    if (this._fading(actor))
+                        continue;
+                    tops.set(key, f);
+                    // Efeito do Cinnamon que começou com ela ainda escondida e voltou a zero.
+                    if (actor.opacity === 0)
+                        actor.opacity = 255;
+                }
+                else if (f.x >= top.x && f.y >= top.y && f.x + f.width <= top.x + top.width &&
+                    f.y + f.height <= top.y + top.height && !this._fading(actor))
+                    covered.add(actor);
+            }
+        }
+        for (const actor of [...this._covered.keys()]) {
+            if (!covered.has(actor))
+                this._uncover(actor);
+        }
+        for (const actor of covered) {
+            if (this._covered.has(actor))
+                continue;
+            const opacity = actor.opacity || 255; // o usuário pode ter ajustado a dele
+            actor.opacity = 0;
+            // Um efeito do Cinnamon mexeu nela: solta e confere de novo, com ele no fim.
+            const id = actor.connect('notify::opacity', () => guard(() => {
+                this._forget(actor);
+                this._schedule();
+            }));
+            this._covered.set(actor, {opacity, id});
+        }
+    }
+
+    _forget(actor) {
+        const state = this._covered.get(actor);
+        if (state)
+            actor.disconnect(state.id);
+        this._covered.delete(actor);
+        return state;
+    }
+
+    _uncover(actor) {
+        const state = this._forget(actor);
+        if (state)
+            actor.opacity = state.opacity;
+    }
+
+    _scheduleMeasure(win) {
+        this._cancelMeasure();
+        this._measure = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CORNER_DELAY, () => {
+            this._measure = 0;
+            guard(() => {
+                const actor = win.get_compositor_private();
+                if (!actor || this._border?.get_parent() !== actor)
+                    return;
+                if (this._fading(actor)) { // transparente, a medida sairia errada
+                    this._scheduleMeasure(win);
+                    return;
+                }
+                this._measureCorners(win);
+                this._styleBorder(win);
+            });
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _cancelMeasure() {
+        if (this._measure)
+            GLib.source_remove(this._measure);
+        this._measure = 0;
+    }
+
+    _measureCorners(win) {
+        this._border.hide(); // não sair na foto
+        guard(() => this._radii.set(win.get_stable_sequence(), cornerRadii(win)));
+        this._border.show();
+    }
+
+    _styleBorder(win) {
+        const [top, bottom] = win._roundedCornersRadius ?? [];
+        const clipped = [top, top, bottom, bottom];
+        const radii = (this._radii.get(win.get_stable_sequence()) ?? [0, 0, 0, 0]).map((own, i) =>
+            Math.max(own, (clipped[i] ?? 0) * global.ui_scale)); // a curva maior é a que aparece
+        // O lado de dentro da borda acompanha a janela; o de fora é a mesma curva,
+        // mais larga. Canto reto na janela, canto reto na borda.
+        const css = radii.map(radius => radius ? `${Math.round(radius / global.ui_scale) + BORDER}px` : '0').join(' ');
+        // Com escala quebrada (125%) a borda e a janela arredondam para pixels
+        // diferentes e sobra uma fresta: avança 1 px por cima da janela.
+        const overlap = Number.isInteger(global.display.get_monitor_scale(win.get_monitor())) ? 0 : 1;
+        this._border.set_style(`border: ${BORDER + overlap}px solid ${this._accent ??= accentColor()}; border-radius: ${css};`);
     }
 
     // A janela em foco mandada a outra área de trabalho leva o usuário junto.
@@ -313,8 +597,12 @@ class GMerry {
 
     _toggle() {
         this._setTiling(!this._on);
-        // Sem ícone o Cinnamon não mostra o aviso.
-        Main.osdWindowManager.show(-1, this._tiledIcon, this._on ? 'Tiling ligado' : 'Tiling desligado');
+        // O desenho do aviso é o do estado novo. Não serve o _full: a janela
+        // maximizada ao ligar conta nele, mas vai entrar na divisão.
+        const win = global.display.focus_window;
+        const monocle = this._on && win && this._eligible(win) && this._monocle.has(this._key(win));
+        const icon = !this._on ? this._offIcon : monocle ? this._monocleIcon : this._tiledIcon;
+        Main.osdWindowManager.show(-1, icon, this._on ? 'Tiling ligado' : 'Tiling desligado');
     }
 
     _setTiling(on) {
@@ -333,6 +621,7 @@ class GMerry {
             if (this._settle)
                 GLib.source_remove(this._settle);
             this._later = 0;
+            this._unpinAll();
             this._jumped.clear(); // na rajada a origem pode ser de um monitor que sumiu
             this._settle = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SETTLE_DELAY, () => {
                 this._settle = 0;
@@ -347,6 +636,7 @@ class GMerry {
             global.display.connectObject(
                 'window-created', (_display, win) => guard(() => this._track(win, false)),
                 // No Muffin o sinal traz o display antes da janela, e sai também em modal sem janela (Alt+Tab).
+                'restacked', () => guard(() => this._syncCovered()),
                 'grab-op-begin', (_display, ...args) => {
                     this._grabbed = args.find(arg => arg instanceof Meta.Window) ?? null;
                     if (this._grabbed)
@@ -358,8 +648,12 @@ class GMerry {
                         return;
                     // O Muffin teleporta a janela para o outro monitor: a animação parte de onde ela estava.
                     const seq = win.get_stable_sequence();
-                    if (this._last.has(seq))
+                    if (this._last.has(seq)) {
                         this._jumped.set(seq, this._last.get(seq));
+                        guard(() => this._pin(win));
+                    } else {
+                        guard(() => this._slideFloating(win));
+                    }
                     schedule();
                 },
                 'grab-op-end', (_display, ...args) => {
@@ -376,6 +670,8 @@ class GMerry {
             const alive = new Set();
             for (const win of allWindows()) {
                 this._track(win, true);
+                if (win.maximized_horizontally && win.maximized_vertically)
+                    this._joining.add(win.get_stable_sequence());
                 alive.add(win.get_stable_sequence());
             }
             this._syncIcon(); // de novo: _eligible só vale depois do _track
@@ -392,7 +688,9 @@ class GMerry {
             Meta.later_remove(this._later);
         if (this._settle)
             GLib.source_remove(this._settle);
-        this._later = this._settle = this._waits = 0;
+        if (this._fit)
+            GLib.source_remove(this._fit);
+        this._later = this._settle = this._fit = this._waits = 0;
         global.display.disconnectObject(this);
         Main.layoutManager.disconnectObject(this);
         for (const win of allWindows()) {
@@ -406,12 +704,16 @@ class GMerry {
             actor.set_translation(0, 0, 0);
         }
         this._animated.clear();
+        for (const seq of [...this._opening.keys()])
+            this._release(seq);
+        this._syncCovered(); // desligado: mostra todas
         this._drawn.clear();
         this._requested.clear();
         this._pending.clear();
         this._fresh.clear();
         this._bounces.clear();
         this._last.clear();
+        this._joining.clear();
         this._jumped.clear();
         this._grabbed = null;
     }
@@ -462,18 +764,74 @@ class GMerry {
             if (maximized(win))
                 win.unmaximize(Meta.MaximizeFlags.BOTH);
             this._drawn.add(seq);
-            this._fresh.add(seq); // o Cinnamon anima a abertura
+            this._fresh.add(seq); // sem animação de movimento nossa na abertura
+            this._hold(win, actor);
             schedule();
         }, this);
+    }
+
+    // O efeito de abertura do Cinnamon prende a janela onde ela nasceu, e ela só
+    // pula para a vaga quando ele acaba. Então encerra o dele, esconde a janela
+    // até ela chegar à vaga e faz ali o mesmo efeito (crescer e aparecer).
+    _hold(win, actor) {
+        const wm = Main.wm;
+        if (!wm.desktop_effects_windows || wm.desktop_effects_map_type === 'none' || !this._eligible(win))
+            return;
+        const seq = win.get_stable_sequence();
+        actor.remove_all_transitions(); // o Cinnamon dá o efeito dele por concluído
+        actor.opacity = 0;
+        const id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, OPEN_WAIT, () => {
+            this._opening.get(seq).id = 0;
+            guard(() => this._reveal(seq));
+            return GLib.SOURCE_REMOVE;
+        });
+        this._opening.set(seq, {actor, id});
+    }
+
+    // Tira da espera e deixa a janela visível, sem efeito.
+    _release(seq) {
+        const state = this._opening.get(seq);
+        if (!state)
+            return null;
+        this._opening.delete(seq);
+        if (state.id)
+            GLib.source_remove(state.id);
+        state.actor.opacity = 255;
+        return state.actor;
+    }
+
+    _reveal(seq) {
+        const actor = this._release(seq);
+        if (!actor)
+            return;
+        actor.set_pivot_point(0.5, 0.5);
+        actor.set_scale(0.94, 0.94);
+        actor.opacity = 0;
+        actor.ease({
+            opacity: 255,
+            scale_x: 1,
+            scale_y: 1,
+            duration: OPEN_DURATION * (Main.wm.window_effect_multiplier ?? 1),
+            mode: Clutter.AnimationMode.EASE_OUT_CUBIC,
+            // Também se outra animação a interromper.
+            onStopped: () => {
+                actor.remove_all_transitions();
+                actor.set_scale(1, 1);
+                actor.set_pivot_point(0, 0);
+                actor.opacity = 255;
+            },
+        });
     }
 
     _untrack(win) {
         const seq = win.get_stable_sequence();
         const actor = win.get_compositor_private();
+        this._release(seq);
         win.disconnectObject(this);
         actor?.disconnectObject(this);
         this._animated.delete(actor);
-        for (const state of [this._order, this._drawn, this._requested, this._pending, this._fresh, this._bounces, this._last, this._jumped])
+        this._uncover(actor);
+        for (const state of [this._order, this._drawn, this._requested, this._pending, this._fresh, this._bounces, this._last, this._joining, this._jumped, this._radii, this._seen])
             state.delete(seq);
         if (this._grabbed === win)
             this._grabbed = null;
@@ -507,6 +865,7 @@ class GMerry {
             !win.get_transient_for() &&
             // Launcher: sem layer-shell no Muffin chega como janela normal; fica solta.
             win.get_wm_class() !== 'vicinae' &&
+            !this._floats(win) &&
             // allows_resize() é falso em toda janela maximizada, que fica no grupo.
             (win.allows_resize() || maximized(win)) &&
             !win.is_skip_taskbar() &&
@@ -516,6 +875,23 @@ class GMerry {
             // Fixada pelo usuário em todas as áreas: fica solta.
             (allAreas(win) || !win.is_on_all_workspaces()) &&
             this._drawn.has(win.get_stable_sequence());
+    }
+
+    _readFloating() {
+        const text = value => String(value ?? '').trim().toLowerCase();
+        this._floating = (this._settings.getValue('floating') ?? [])
+            .filter(rule => rule.enabled)
+            .map(rule => ({app: text(rule.app), title: text(rule.title)}))
+            .filter(rule => rule.app || rule.title); // linha vazia valeria para todas
+    }
+
+    // Janela da lista de exceções: abre onde o Muffin a põe e fica fora da divisão.
+    _floats(win) {
+        const names = [win.get_wm_class(), win.get_wm_class_instance(), win.get_gtk_application_id()]
+            .map(name => name?.toLowerCase());
+        const title = (win.get_title() ?? '').toLowerCase();
+        return this._floating.some(rule =>
+            (!rule.app || names.includes(rule.app)) && title.includes(rule.title));
     }
 
     _rank(win) {
@@ -545,7 +921,32 @@ class GMerry {
         return `${ws}:${win.get_monitor()}`;
     }
 
+    // Maximizada de verdade cobriria o grupo e deixaria a vaga dela vazia por
+    // trás. Com o tiling ligado, maximizar (botão, clique duplo no título) é o
+    // mesmo que Meta+F: alterna o Monocle do grupo. A que já estava maximizada ao
+    // ligar o tiling só entra na divisão. Devolve as que saíram do maximizado.
+    _absorbMaximized() {
+        const freed = new Set();
+        const keys = new Set();
+        for (const win of allWindows()) {
+            if (win === this._grabbed || !win.maximized_horizontally || !win.maximized_vertically || !this._eligible(win))
+                continue;
+            if (!this._joining.delete(win.get_stable_sequence()))
+                keys.add(this._key(win));
+            freed.add(win);
+        }
+        for (const win of freed)
+            win.unmaximize(Meta.MaximizeFlags.BOTH);
+        for (const key of keys) {
+            if (!this._monocle.delete(key))
+                this._monocle.add(key);
+            this._announce = true;
+        }
+        return freed;
+    }
+
     _relayout() {
+        const freed = this._absorbMaximized();
         // Todos os retângulos antes do primeiro pedido: um erro aqui não deixa
         // a divisão pela metade.
         const plan = [];
@@ -556,12 +957,19 @@ class GMerry {
             rects.forEach((rect, i) => plan.push([wins[i], rect]));
         }
         for (const [win, rect] of plan)
-            this._place(win, rect);
+            this._place(win, rect, freed.has(win));
+        this._refits.clear();
+        this._scheduleFit();
+        this._unpinAll(); // as que não receberam vaga
+        this._jumped.clear();
         this._fresh.clear();
         this._syncIcon();
+        this._syncCovered();
     }
 
-    _place(win, rect) {
+    // `force`: acabou de sair do maximizado; a moldura ainda é a antiga e o app
+    // vai voltar ao tamanho de antes, então o pedido sai mesmo que ela coincida.
+    _place(win, rect, force) {
         const seq = win.get_stable_sequence();
         const frame = win.get_frame_rect();
         const last = this._requested.get(seq);
@@ -572,14 +980,79 @@ class GMerry {
         // recebe o mesmo pedido de novo enquanto continuar onde foi posto.
         // Com outro pedido ainda em curso, a moldura atual não basta: o pedido velho
         // chegaria depois e, maior que a área útil, o Muffin empurra a janela de monitor.
-        if (maximized(win) || win === this._grabbed ||
-            (same(frame, rect) && (!last || same(last, rect))) ||
-            (last && same(last, rect) && frame.x === rect.x && frame.y === rect.y))
+        if (maximized(win) || win === this._grabbed || (!force &&
+            ((same(frame, rect) && (!last || same(last, rect))) ||
+            (last && same(last, rect) && frame.x === (last.at?.x ?? rect.x) && frame.y === (last.at?.y ?? rect.y))))) {
+            if (jumped && !maximized(win) && win !== this._grabbed)
+                this._glide(win, {...jumped, slide: true}); // monitores iguais: chegou já na vaga
+            else if (jumped)
+                this._unpin(win);
+            if (same(frame, rect))
+                this._reveal(seq); // abriu já do tamanho da vaga
             return;
-        this._requested.set(seq, rect);
+        }
+        this._requested.set(seq, {...rect});
         // Já no lugar (só cobre um pedido velho em curso): nada a animar.
-        this._pending.set(seq, this._fresh.has(seq) || same(frame, rect) ? null : jumped ?? this._visual(win));
+        const from = this._fresh.has(seq) || (same(frame, rect) && !force) ? null : jumped ?? this._visual(win);
+        this._pending.set(seq, from && {...from, slide: !!jumped});
+        if (jumped && !from)
+            this._unpin(win);
         win.move_resize_frame(true, rect.x, rect.y, rect.width, rect.height);
+    }
+
+    _scheduleFit() {
+        if (this._fit)
+            GLib.source_remove(this._fit);
+        this._fit = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FIT_DELAY, () => {
+            this._fit = 0;
+            guard(() => this._fitRefused());
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // Um app com tamanho mínimo maior que a vaga não responde ao pedido, e o
+    // Muffin deixa a janela onde estava, por cima das outras. Leva para a vaga no
+    // tamanho que ela tem, sem sair da área útil. Um app só lento cairia no mesmo
+    // caso, então depois pede o tamanho da vaga mais uma vez.
+    _fitRefused() {
+        let again = false;
+        for (const win of allWindows()) {
+            const seq = win.get_stable_sequence();
+            const rect = this._last.get(seq);
+            if (!rect || win === this._grabbed || maximized(win) || !this._eligible(win))
+                continue;
+            const f = win.get_frame_rect();
+            if (same(f, rect))
+                continue;
+            // Pedido já dado por atendido, e o app mudou depois: a maximizada
+            // sozinha no monitor já tem o tamanho da vaga antes de voltar ao dela.
+            if (!this._requested.has(seq)) {
+                const n = (this._refits.get(seq) ?? 0) + 1;
+                this._refits.set(seq, n);
+                if (n > 3)
+                    continue; // app que insiste: não brigar
+                this._requested.set(seq, {...rect});
+            }
+            const last = this._requested.get(seq);
+            const a = win.get_work_area_current_monitor();
+            const x = Math.max(a.x, Math.min(last.x, a.x + a.width - f.width));
+            const y = Math.max(a.y, Math.min(last.y, a.y + a.height - f.height));
+            last.at = {x, y};
+            last.tries = (last.tries ?? 0) + 1;
+            if (last.tries > 3)
+                continue;
+            if (f.x !== x || f.y !== y) {
+                win.move_resize_frame(true, x, y, f.width, f.height);
+                again = true;
+            } else if (!last.retried) {
+                last.retried = true;
+                win.move_resize_frame(true, x, y, last.width, last.height);
+                again = true;
+            }
+            this._reveal(seq);
+        }
+        if (again)
+            this._scheduleFit();
     }
 
     // Onde a moldura aparece na tela agora, com a animação em curso. O pivô é
@@ -597,22 +1070,9 @@ class GMerry {
         };
     }
 
-    // A moldura mudou de fato (o app respondeu): a janela parte de onde
-    // aparecia antes do pedido. Nunca agenda recálculo.
-    _moved(win) {
-        const seq = win.get_stable_sequence();
-        // Pedido atendido por inteiro: deixa de contar como pedido em curso.
-        const last = this._requested.get(seq);
-        if (last && same(win.get_frame_rect(), last))
-            this._requested.delete(seq);
-        if (!this._pending.has(seq))
-            return;
-        const from = this._pending.get(seq);
-        this._pending.delete(seq);
+    // Desenha a janela em `from`, sem mexer no lugar real dela.
+    _drawAt(win, from) {
         const actor = win.get_compositor_private();
-        const duration = ANIMATION_DURATION;
-        if (!from || !actor || !duration)
-            return;
         const f = win.get_frame_rect();
         const b = win.get_buffer_rect();
         const sx = ANIMATE_SCALE ? from.width / f.width : 1;
@@ -623,6 +1083,95 @@ class GMerry {
         // Com o pivô em (0, 0), a translação compensa o deslocamento da moldura
         // dentro do ator escalado, como se o pivô fosse o canto da moldura.
         actor.set_translation(from.x - b.x - sx * (f.x - b.x), from.y - b.y - sy * (f.y - b.y), 0);
+    }
+
+    // Fora da divisão não há vaga: desliza de onde estava no monitor anterior.
+    _slideFloating(win) {
+        const from = this._seen.get(win.get_stable_sequence())?.before;
+        if (from && this._floats(win) && this._drawn.has(win.get_stable_sequence()) &&
+            !maximized(win) && !win.minimized && !win.is_fullscreen())
+            this._glide(win, {...from, slide: true});
+    }
+
+    // Guarda a última moldura em cada monitor. Pela posição: get_monitor() só
+    // muda depois deste aviso.
+    _see(win) {
+        const seq = win.get_stable_sequence();
+        const f = win.get_frame_rect();
+        const monitor = global.display.get_monitor_index_for_rect(f);
+        const frame = {x: f.x, y: f.y, width: f.width, height: f.height};
+        const seen = this._seen.get(seq);
+        if (seen?.monitor === monitor)
+            seen.frame = frame;
+        else
+            this._seen.set(seq, {monitor, frame, before: seen?.frame});
+    }
+
+    // Trocou de monitor: continua desenhada onde estava até a vaga nova ser
+    // calculada, senão pisca um quadro no destino antes de deslizar.
+    _pin(win) {
+        const from = this._jumped.get(win.get_stable_sequence());
+        const f = win.get_frame_rect();
+        if (!from || !f.width || !f.height || !this._eligible(win) || maximized(win))
+            return;
+        this._drawAt(win, from);
+        this._animated.add(win.get_compositor_private());
+    }
+
+    _unpinAll() {
+        for (const win of allWindows()) {
+            if (this._jumped.has(win.get_stable_sequence()))
+                this._unpin(win);
+        }
+    }
+
+    _unpin(win) {
+        const actor = win.get_compositor_private();
+        if (!this._animated.delete(actor))
+            return;
+        actor.remove_all_transitions();
+        actor.set_scale(1, 1);
+        actor.set_translation(0, 0, 0);
+    }
+
+    // A moldura mudou de fato (o app respondeu): a janela parte de onde
+    // aparecia antes do pedido. Nunca agenda recálculo.
+    _moved(win) {
+        this._see(win);
+        if (win === global.display.focus_window)
+            this._syncBorder();
+        const seq = win.get_stable_sequence();
+        // Pedido atendido por inteiro: deixa de contar como pedido em curso.
+        const last = this._requested.get(seq);
+        if (last && same(win.get_frame_rect(), last)) {
+            this._requested.delete(seq);
+            this._reveal(seq); // só faz algo na que está abrindo
+        }
+        if (this._last.has(seq) && !same(win.get_frame_rect(), this._last.get(seq)) && !this._later)
+            this._scheduleFit();
+        if (!this._pending.has(seq)) {
+            if (this._jumped.has(seq))
+                this._pin(win); // o Muffin a move em mais de um passo
+            this._syncCovered();
+            return;
+        }
+        const from = this._pending.get(seq);
+        this._pending.delete(seq);
+        if (from)
+            this._glide(win, from);
+        else
+            this._syncCovered();
+    }
+
+    // Leva a janela, já no lugar real dela, de `from` até lá.
+    _glide(win, from) {
+        const actor = win.get_compositor_private();
+        const duration = from.slide ? SLIDE_DURATION : ANIMATION_DURATION;
+        if (!actor || !duration) {
+            this._syncCovered();
+            return;
+        }
+        this._drawAt(win, from);
         this._animated.add(actor);
         actor.ease({
             translation_x: 0,
@@ -630,8 +1179,12 @@ class GMerry {
             scale_x: 1,
             scale_y: 1,
             duration,
-            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
-            onStopped: () => this._animated?.delete(actor),
+            mode: from.slide ? Clutter.AnimationMode.EASE_OUT_CUBIC : Clutter.AnimationMode.EASE_OUT_QUAD,
+            onStopped: () => {
+                this._animated?.delete(actor);
+                if (this._on)
+                    guard(() => this._syncCovered());
+            },
         });
     }
 

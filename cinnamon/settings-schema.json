@@ -1,0 +1,29 @@
+{
+    "head": {
+        "type": "header",
+        "description": "Janelas flutuantes"
+    },
+    "floating": {
+        "type": "list",
+        "description": "Abrem flutuando e ficam fora da divisão. Preencha o programa, um trecho do título ou os dois.",
+        "height": 340,
+        "columns": [
+            {"id": "enabled", "title": "Ativa", "type": "boolean", "default": true},
+            {"id": "app", "title": "Programa", "type": "string", "default": ""},
+            {"id": "title", "title": "Título contém", "type": "string", "default": ""}
+        ],
+        "default": [
+            {"enabled": true, "app": "org.gnome.Calculator", "title": ""},
+            {"enabled": true, "app": "gnome-calculator", "title": ""},
+            {"enabled": true, "app": "cinnamon-screenshot", "title": ""},
+            {"enabled": true, "app": "org.gnome.Screenshot", "title": ""},
+            {"enabled": true, "app": "pavucontrol", "title": ""},
+            {"enabled": true, "app": "blueman-manager", "title": ""},
+            {"enabled": true, "app": "nm-connection-editor", "title": ""},
+            {"enabled": true, "app": "org.gnome.Characters", "title": ""},
+            {"enabled": true, "app": "", "title": "picture in picture"},
+            {"enabled": true, "app": "", "title": "picture-in-picture"}
+        ],
+        "tooltip": "O nome do programa aparece em Melange (Alt+F2, lg), na aba Windows, como wmclass. Maiúsculas não importam."
+    }
+}

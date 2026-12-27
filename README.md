@@ -139,6 +139,8 @@ extensão. O Cinnamon a carrega na hora, sem novo login.
 - **Meta+T** liga e desliga o tiling e mostra um aviso na tela.
 - Com o tiling ligado, **Meta+Esquerda/Direita** trocam a janela de lugar e
   **Meta+F** alterna o Monocle. Desligado, os três voltam ao nativo.
+- Com o tiling ligado, **maximizar** (botão ou clique duplo no título) é o mesmo
+  que Meta+F. Uma janela já maximizada ao ligar o tiling entra na divisão.
 - O **ícone no painel** mostra o estado, como no GNOME: apagado com o tiling
   desligado, cheio quando a janela em foco ocupa a área toda. É o primeiro
   da área direita do painel. Clicar nele liga e desliga o tiling. Não tem menu.
@@ -150,6 +152,23 @@ extensão. O Cinnamon a carrega na hora, sem novo login.
 texto (Ctrl+Alt+F3) apague o link
 `~/.local/share/cinnamon/extensions/gmerry@jeffersonxc22` e entre de novo na
 sessão.
+
+**Borda:** com o tiling ligado, a janela em foco ganha uma borda de 3 px na cor
+de destaque escolhida em Temas; trocar a cor lá muda a borda na hora. Os
+cantos seguem os da janela, medidos na imagem dela: cada programa arredonda os
+seus de um jeito. Com a extensão Rounded Corners ligada, vale o raio dela. No Monocle, as janelas cobertas pela da frente ficam
+invisíveis, para os cantos e as sombras delas não vazarem. A espessura é a constante `BORDER` do `cinnamon/extension.js` (0 desliga).
+
+**Abertura:** a janela nova só aparece já na vaga dela, crescendo de leve. O
+efeito do Cinnamon a animava onde nasceu e ela pulava para a vaga no fim. Segue o
+liga/desliga e a velocidade de Efeitos.
+
+**Janelas flutuantes:** em Configurações → Extensões → GMerry (engrenagem) há a
+lista dos programas que abrem flutuando e não contam na divisão. Vale na hora.
+Diálogos e janelas de tamanho fixo já ficam fora sozinhos.
+
+**Tamanho mínimo:** o app que não encolhe até a vaga fica nela no tamanho que
+aceita, sobre parte da vizinha, sem sair da tela.
 
 **Limitações:**
 
