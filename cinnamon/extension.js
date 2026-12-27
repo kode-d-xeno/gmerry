@@ -315,6 +315,11 @@ class GMerry {
             // Maximizar e restaurar passam por aqui; a troca de foco não avisa.
             [global.window_manager, global.window_manager.connect('size-changed', () => guard(() => this._syncIcon(true)))],
         ];
+        this._watcher = {}; // dono dos sinais de _watchScale: vale também com o tiling desligado
+        global.display.connectObject('window-created', (_display, win) =>
+            guard(() => this._watchScale(win.get_compositor_private())), this._watcher);
+        for (const win of allWindows())
+            this._watchScale(win.get_compositor_private());
         this._focus = global.display.focus_window;
         this._prevFocus = null;
         this._focusAt = 0;
@@ -336,6 +341,10 @@ class GMerry {
         this._settings = null;
         for (const [source, id] of this._iconSignals)
             source.disconnect(id);
+        global.display.disconnectObject(this._watcher);
+        for (const win of allWindows())
+            this._unwatchScale(win.get_compositor_private());
+        this._watcher = null;
         for (const button of this._buttons)
             button.destroy();
         this._buttons = this._tiledIcon = this._monocleIcon = this._offIcon = this._focus = this._prevFocus = null;
@@ -478,6 +487,32 @@ class GMerry {
     // sombras das de trás vazam pelos cantos arredondados da que está na frente.
     // Só esconde a que está de fato coberta e parada. Pela opacidade: as
     // miniaturas (Alt+Tab, barra, Expo) desenham a janela sem depender dela.
+    // Efeito de desenho (cantos e sombra do Rounded Corners) guarda a janela numa
+    // imagem, 2x num monitor de 125% e 1x num de 100%. Ao trocar de escala, o
+    // Clutter mostra a imagem velha com a escala nova, no dobro ou na metade do
+    // tamanho, até o app redesenhar algo. Pede o redesenho na hora.
+    _watchScale(actor) {
+        if (!actor)
+            return;
+        actor.connectObject(
+            'resource-scale-changed', () => {
+                if (actor.has_effects())
+                    actor.queue_redraw();
+            },
+            'actor-added', (_actor, child) => guard(() => this._watchScale(child)),
+            this._watcher);
+        for (const child of actor.get_children())
+            this._watchScale(child);
+    }
+
+    _unwatchScale(actor) {
+        if (!actor)
+            return;
+        actor.disconnectObject(this._watcher);
+        for (const child of actor.get_children())
+            this._unwatchScale(child);
+    }
+
     _syncCovered() {
         const covered = new Set();
         if (this._on && this._monocle.size) {
