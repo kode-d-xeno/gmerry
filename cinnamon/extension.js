@@ -116,6 +116,8 @@ const same = (a, b) => a.x === b.x && a.y === b.y && a.width === b.width && a.he
 // O Cinnamon não tem o display.list_all_windows() do GNOME Shell. Esta lista inclui a janela que ainda anima o fechamento.
 const allWindows = () => global.get_window_actors().map(actor => actor.meta_window);
 
+const interfaceSettings = new Gio.Settings({schema_id: 'org.cinnamon.desktop.interface'});
+
 // A cor de destaque escolhida em Temas não tem chave própria no Cinnamon: ela
 // vem dentro do tema. A parte cheia do controle deslizante é sempre dessa cor.
 function accentColor() {
@@ -123,7 +125,26 @@ function accentColor() {
     Main.uiGroup.add_child(probe); // o tema só vale para ator no palco
     const [found, color] = probe.get_theme_node().lookup_color('-slider-active-background-color', false);
     probe.destroy();
-    return found ? color.to_string().slice(0, 7) : BORDER_FALLBACK; // #rrggbbaa sem o alfa
+    const hex = found ? color.to_string().slice(0, 7) : null; // #rrggbbaa sem o alfa
+    // O tema "cinnamon" não segue a cor escolhida (o controle é branco): vale a do tema dos aplicativos.
+    const neutral = !found || (color.red === color.green && color.green === color.blue);
+    return (neutral && appThemeAccent()) || hex || BORDER_FALLBACK;
+}
+
+// A mesma cor, lida do arquivo de tema do Cinnamon que acompanha o tema dos aplicativos.
+function appThemeAccent() {
+    const name = interfaceSettings.get_string('gtk-theme');
+    const dirs = [`${GLib.get_home_dir()}/.themes`,
+        ...[GLib.get_user_data_dir(), ...GLib.get_system_data_dirs()].map(dir => `${dir}/themes`)];
+    for (const dir of dirs) {
+        try {
+            const [, bytes] = GLib.file_get_contents(`${dir}/${name}/cinnamon/cinnamon.css`);
+            const match = /-slider-active-background-color:\s*(#[0-9a-f]{6})\b/i.exec(new TextDecoder().decode(bytes));
+            if (match)
+                return match[1];
+        } catch { /* o tema não está nesta pasta */ }
+    }
+    return null;
 }
 
 // Raio do canto superior esquerdo de uma imagem quadrada, pela transparência:
@@ -300,11 +321,8 @@ class GMerry {
                     this._styleBorder(win);
             }))],
             // Tema ou cor de destaque trocados: refaz a borda na cor nova.
-            [Main.themeManager, Main.themeManager.connect('theme-set', () => guard(() => {
-                this._accent = null;
-                this._border?.destroy();
-                this._syncBorder();
-            }))],
+            [Main.themeManager, Main.themeManager.connect('theme-set', () => guard(() => this._resetAccent()))],
+            [interfaceSettings, interfaceSettings.connect('changed::gtk-theme', () => guard(() => this._resetAccent()))],
             [global.display, global.display.connect('notify::focus-window', () => guard(() => {
                 // Histórico curto do foco: _follow precisa saber quem tinha o foco ao ser movida.
                 this._prevFocus = this._focus;
@@ -432,6 +450,12 @@ class GMerry {
 
     // Filha do ator da janela: acompanha sozinha a animação, a pilha e a troca
     // de área de trabalho. Só nas janelas que o tiling controla.
+    _resetAccent() {
+        this._accent = null;
+        this._border?.destroy();
+        this._syncBorder();
+    }
+
     _syncBorder() {
         const win = global.display.focus_window;
         const actor = BORDER && this._on && win && this._eligible(win) && !maximized(win)
@@ -456,7 +480,7 @@ class GMerry {
             });
             actor.add_child(border);
             this._border = border;
-            if (!this._radii.has(win.get_stable_sequence()) && !this._fading(actor))
+            if (!this._radii.has(win.get_stable_sequence()) && !this._fading(actor) && !this._animated.has(actor))
                 this._measureCorners(win);
             this._styleBorder(win);
         }
@@ -581,7 +605,7 @@ class GMerry {
                 const actor = win.get_compositor_private();
                 if (!actor || this._border?.get_parent() !== actor)
                     return;
-                if (this._fading(actor)) { // transparente, a medida sairia errada
+                if (this._fading(actor) || this._animated.has(actor)) { // transparente ou deslizando, a medida sairia errada
                     this._scheduleMeasure(win);
                     return;
                 }

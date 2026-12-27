@@ -154,7 +154,8 @@ texto (Ctrl+Alt+F3) apague o link
 sessão.
 
 **Borda:** com o tiling ligado, a janela em foco ganha uma borda de 3 px na cor
-de destaque escolhida em Temas; trocar a cor lá muda a borda na hora. Os
+de destaque escolhida em Temas; trocar a cor lá muda a borda na hora. Com o
+tema de barra `cinnamon`, que não tem cor própria, vale a do tema dos aplicativos. Os
 cantos seguem os da janela, medidos na imagem dela: cada programa arredonda os
 seus de um jeito. Com a extensão Rounded Corners ligada, vale o raio dela. No Monocle, as janelas cobertas pela da frente ficam
 invisíveis, para os cantos e as sombras delas não vazarem. A espessura é a constante `BORDER` do `cinnamon/extension.js` (0 desliga).
