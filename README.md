@@ -35,7 +35,7 @@ você junto, e a mandada a outro monitor desliza até a vaga nova.
 ## Instalar
 
 ```sh
-git clone https://github.com/jeffersonxc22/gmerry
+git clone https://github.com/kode-d-xeno/gmerry
 cd gmerry
 ./install.sh
 ```
