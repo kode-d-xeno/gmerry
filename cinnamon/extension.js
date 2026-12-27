@@ -298,7 +298,11 @@ class GMerry {
         this._offIcon = icon('gmerry-off-symbolic'); // só no aviso: no painel quem apaga é a opacidade
         // Membro privado do Cinnamon; panels tem buracos (null) nos índices sem painel.
         // shortcut: painel criado depois do enable fica sem ícone; ouvir panelManager se incomodar
-        this._buttons = Main.panelManager.panels.filter(Boolean).map(panel => {
+        // Um ícone por monitor: com barra em cima e embaixo, só na de cima.
+        const {PanelLoc} = imports.ui.panel;
+        const panels = Main.panelManager.panels.filter(Boolean);
+        const hasTop = panel => panels.some(other => other.monitorIndex === panel.monitorIndex && other.panelPosition === PanelLoc.top);
+        this._buttons = panels.filter(panel => panel.panelPosition === PanelLoc.top || !hasTop(panel)).map(panel => {
             const button = new St.Button({
                 style_class: 'applet-box',
                 reactive: true,

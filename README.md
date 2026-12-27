@@ -143,7 +143,8 @@ extensão. O Cinnamon a carrega na hora, sem novo login.
   que Meta+F. Uma janela já maximizada ao ligar o tiling entra na divisão.
 - O **ícone no painel** mostra o estado, como no GNOME: apagado com o tiling
   desligado, cheio quando a janela em foco ocupa a área toda. É o primeiro
-  da área direita do painel. Clicar nele liga e desliga o tiling. Não tem menu.
+  da área direita do painel; com barra em cima e embaixo no mesmo monitor, só
+  aparece na de cima. Clicar nele liga e desliga o tiling. Não tem menu.
 - Avisos, foco seguindo a janela e deslize entre monitores: como no GNOME.
 - Os valores são fixos no código: gap de 12 px, animação de 250 ms. Não há
   tela de preferências.
